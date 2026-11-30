@@ -1,6 +1,7 @@
 mod actions;
 mod click;
 mod common;
+mod health;
 
 mod transactions;
 mod types;
@@ -55,6 +56,19 @@ async fn main() {
 
     tracing::log::info!(target: PROJECT_ID, "Starting Clickhouse Provider");
 
+    // Only the live indexer serves `/indexer-health`. A backfill (`<start> <end>`) is expected to
+    // be behind, and has to be able to run next to the live indexer without fighting over the
+    // port. Bound before anything that can block on ClickHouse or neardata, so a start-up that
+    // hangs there reports 503 rather than refusing connections.
+    let health = std::env::args().nth(2).is_none().then(|| {
+        health::serve_from_env(
+            "final",
+            "INDEXER_HEALTH_PORT",
+            "INDEXER_HEALTH_MAX_LATENCY_SEC",
+            PROJECT_ID,
+        )
+    });
+
     let db = Arc::new(ClickDB::new());
     db.verify_connection()
         .await
@@ -92,8 +106,12 @@ async fn main() {
             .expect("Failed to parse end backfill block height")
     });
 
-    let transactions_data =
-        TransactionsData::new(chain_id, end_backfill_block_height.is_some(), db.clone());
+    let transactions_data = TransactionsData::new(
+        chain_id,
+        end_backfill_block_height.is_some(),
+        db.clone(),
+        health,
+    );
     let db_last_block_height = transactions_data
         .last_block_in_range(
             &db,

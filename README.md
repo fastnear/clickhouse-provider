@@ -14,8 +14,18 @@
 | `CLICKHOUSE_INSERT_END_TIMEOUT_SECS` | `30` | Timeout for the server to acknowledge one INSERT attempt |
 | `CLICKHOUSE_INSERT_RETRY_BUDGET_SECS` | `300` | Wall-clock budget for one table's insert across all retries |
 | `CLICKHOUSE_SKIP_COMMIT` | `false` | Dry run: process blocks but write nothing |
+| `INDEXER_HEALTH_PORT` | `3040` | Port serving `GET /indexer-health` |
+| `INDEXER_HEALTH_MAX_LATENCY_SEC` | `15` | How old the last committed block may be for `/indexer-health` to return 200 |
 
 Optional CLI args select a backfill range: `clickhouse-provider <start_height> <end_height>`.
+
+#### Health endpoint
+
+`GET /indexer-health` returns 200 while the last block committed to ClickHouse is younger than
+`INDEXER_HEALTH_MAX_LATENCY_SEC`, and 503 otherwise, with the details as JSON. The age is measured
+when the request arrives, against the same block the `Committed ... freshness` log line reports, so
+a stalled indexer turns 503 by itself. It is 503 from start-up until the first live commit lands.
+A backfill run does not serve it.
 
 #### How committing works
 
