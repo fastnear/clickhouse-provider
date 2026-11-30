@@ -46,6 +46,30 @@ comparing heights.
 
 The explorer is transaction focused. Everything is bundled around transactions.
 
+#### External contract calls
+
+Since protocol version 89 a transaction can be an external contract call, which has no signer,
+public key, nonce or actions. The tables keep their columns, and such a call is recorded as
+follows:
+
+- `transaction_hash` is the unique id of that copy of the call (`transaction_id`), not a
+  content hash. The same call included at another block height gets another id.
+- In `transactions`, the contract stands in for the signer and the receiver: `signer_id`,
+  `receiver_id`, `real_signer_id` and `real_receiver_id` are the contract, `signer_public_key`
+  is empty and `nonce` is 0. An empty `signer_public_key` identifies an external call. The
+  contract gets the signer flags in `account_txs`.
+- The call runs its contract in the transaction itself, not in a receipt. Its gas and tokens
+  burnt are included in the transaction totals, and its JSON events are written to `events`
+  with the transaction id as `receipt_id`, the transaction's index in the block as
+  `receipt_index`, the contract as `signer_id`, `predecessor_id` and `receiver_id`, and
+  `num_actions` 0. The run has no rows in `receipt_txs` or `actions`.
+- A call that sends no receipts is complete in the block that includes it. In live mode a
+  call that sends receipts is first written in that block with `is_completed` false, and is
+  rewritten as its receipts run.
+- Receipts the call sends carry the contract as `signer_id`. In `raw_tx` they have no
+  `signer_public_key`, and the transaction object has `"kind": "external_call"` (a signed
+  transaction has `"kind": "signed"`).
+
 ```clickhouse
 -- This is a ClickHouse table.
 CREATE TABLE local_raw_tx ON CLUSTER '{cluster}'

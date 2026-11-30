@@ -1,6 +1,8 @@
 use clickhouse::Row;
 use fastnear_primitives::near_indexer_primitives::types::AccountId;
-use fastnear_primitives::near_indexer_primitives::views::{ReceiptEnumView, SignedTransactionView};
+use fastnear_primitives::near_indexer_primitives::views::{
+    ReceiptEnumView, TransactionEnvelopeView,
+};
 use fastnear_primitives::near_indexer_primitives::{views, CryptoHash};
 use fastnear_primitives::near_primitives::types::BlockHeight;
 use fastnear_primitives::near_primitives::views::{
@@ -20,6 +22,12 @@ pub struct EventJson {
 }
 
 /*
+   An external call has no signer, public key or nonce. Its contract stands in for the signer
+   and the receiver: `signer_id`, `receiver_id`, `real_signer_id` and `real_receiver_id` are the
+   contract, `signer_public_key` is empty and `nonce` is 0. Its `transaction_hash` is the unique
+   id of that copy of the call (the same call included at another height gets another id), and
+   its `gas_burnt` / `tokens_burnt` include the call's own run.
+
    transaction_hash   String COMMENT 'Transaction hash',
    signer_id          String COMMENT 'The account ID of the transaction signer',
    tx_block_height    UInt64 COMMENT 'The block height when the transaction was included',
@@ -293,7 +301,8 @@ pub struct PendingTransaction {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TransactionView {
-    pub transaction: SignedTransactionView,
+    /// Signed, or an external call, which has no signer, public key, nonce or actions.
+    pub transaction: TransactionEnvelopeView,
     pub execution_outcome: ImprovedExecutionOutcome,
     pub receipts: Vec<ImprovedExecutionOutcomeWithReceipt>,
     pub data_receipts: Vec<ImprovedReceiptView>,

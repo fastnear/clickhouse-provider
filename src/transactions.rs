@@ -4,9 +4,11 @@ use fastnear_primitives::near_indexer_primitives::views::ExecutionStatusView;
 use fastnear_primitives::near_indexer_primitives::IndexerTransactionWithOutcome;
 use fastnear_primitives::near_primitives::hash::CryptoHash;
 use fastnear_primitives::near_primitives::types::{AccountId, BlockHeight};
-use fastnear_primitives::near_primitives::views::{ActionView, ReceiptEnumView};
+use fastnear_primitives::near_primitives::views::{
+    ActionView, ReceiptEnumView, TransactionEnvelopeView,
+};
 
-use crate::actions::extract_rows;
+use crate::actions::{extract_external_call_events, extract_rows};
 use fastnear_primitives::near_primitives::action::delegate::VersionedDelegateActionPayload;
 use serde_json::Value;
 use std::collections::hash_map::Entry;
@@ -137,8 +139,62 @@ impl TxRows {
 }
 
 impl PendingTransaction {
+    /// The transaction's hash, or for an external call the unique id of this copy of the call.
     pub fn transaction_hash(&self) -> CryptoHash {
-        self.transaction.transaction.hash
+        self.transaction.transaction.id()
+    }
+}
+
+/// Who a transaction is from and to, as the `transactions` row records it.
+#[derive(Debug, PartialEq)]
+struct TxParties {
+    signer_id: String,
+    receiver_id: String,
+    /// Empty for an external call, which no key signed.
+    signer_public_key: String,
+    nonce: u64,
+    /// The sender and the receiver of the delegate action of a relayed transaction.
+    delegate: Option<(String, String)>,
+    is_external_call: bool,
+}
+
+/// An external call has no signer, public key, nonce or actions. Its contract accepts and pays
+/// for it, and is the signer on every receipt it sends, so the contract stands in for both the
+/// signer and the receiver here.
+fn tx_parties(transaction: &TransactionEnvelopeView) -> TxParties {
+    match transaction {
+        TransactionEnvelopeView::Signed(tx) => TxParties {
+            signer_id: tx.signer_id.to_string(),
+            receiver_id: tx.receiver_id.to_string(),
+            signer_public_key: tx.public_key.to_string(),
+            nonce: tx.nonce,
+            delegate: tx.actions.iter().find_map(|action| match action {
+                ActionView::Delegate {
+                    delegate_action, ..
+                } => Some((
+                    delegate_action.sender_id.to_string(),
+                    delegate_action.receiver_id.to_string(),
+                )),
+                ActionView::DelegateV2 {
+                    delegate_action, ..
+                } => Some(match delegate_action {
+                    VersionedDelegateActionPayload::V2(delegate_payload) => (
+                        delegate_payload.sender_id.to_string(),
+                        delegate_payload.receiver_id.to_string(),
+                    ),
+                }),
+                _ => None,
+            }),
+            is_external_call: false,
+        },
+        TransactionEnvelopeView::Unsigned(call) => TxParties {
+            signer_id: call.contract_id.to_string(),
+            receiver_id: call.contract_id.to_string(),
+            signer_public_key: String::new(),
+            nonce: 0,
+            delegate: None,
+            is_external_call: true,
+        },
     }
 }
 
@@ -286,10 +342,35 @@ impl TransactionsData {
                         committed_tx_row: None,
                         committed_account_tx_rows: Accounts::new(),
                     };
+                    let mut keep_pending = true;
+                    if let TransactionEnvelopeView::Unsigned(call) =
+                        &pending_transaction.transaction.transaction
+                    {
+                        // An external call runs its contract in the transaction's own outcome,
+                        // so the events it logs are here and not on any receipt.
+                        pending_event_rows.extend(extract_external_call_events(
+                            call,
+                            tx_index,
+                            &pending_transaction.transaction.execution_outcome.outcome,
+                            &block_info,
+                            &mut block_data_index,
+                        ));
+                        // That run is an execution like a receipt's, so the call is committed
+                        // by the same rule as a transaction whose receipt ran (see below). A
+                        // call that sends no receipts is complete as included, and no receipt
+                        // would ever bring it to a commit.
+                        let is_completed = pending_transaction.pending_receipt_ids.is_empty();
+                        if !(self.is_backfill || catching_up) || is_completed {
+                            transactions_to_commit.insert(pending_transaction.transaction_hash());
+                        }
+                        keep_pending = !catching_up || !is_completed;
+                    }
                     tx_index += 1;
-                    let pending_receipt_ids = pending_transaction.pending_receipt_ids.clone();
-                    self.tx_cache
-                        .insert_transaction(pending_transaction, &pending_receipt_ids);
+                    if keep_pending {
+                        let pending_receipt_ids = pending_transaction.pending_receipt_ids.clone();
+                        self.tx_cache
+                            .insert_transaction(pending_transaction, &pending_receipt_ids);
+                    }
                 }
                 for receipt in chunk
                     .local_receipts
@@ -530,41 +611,14 @@ impl TransactionsData {
 
     fn process_transaction(&mut self, transaction: &mut PendingTransaction) {
         let tx_hash = transaction.transaction_hash().to_string();
-        let signer_id = transaction
-            .transaction
-            .transaction
-            .signer_id
-            .clone()
-            .to_string();
-        let receiver_id = transaction
-            .transaction
-            .transaction
-            .receiver_id
-            .clone()
-            .to_string();
-        let delegate_accounts =
-            transaction
-                .transaction
-                .transaction
-                .actions
-                .iter()
-                .find_map(|action| match action {
-                    ActionView::Delegate {
-                        delegate_action, ..
-                    } => Some((
-                        delegate_action.sender_id.to_string(),
-                        delegate_action.receiver_id.to_string(),
-                    )),
-                    ActionView::DelegateV2 {
-                        delegate_action, ..
-                    } => Some(match delegate_action {
-                        VersionedDelegateActionPayload::V2(delegate_payload) => (
-                            delegate_payload.sender_id.to_string(),
-                            delegate_payload.receiver_id.to_string(),
-                        ),
-                    }),
-                    _ => None,
-                });
+        let TxParties {
+            signer_id,
+            receiver_id,
+            signer_public_key,
+            nonce,
+            delegate: delegate_accounts,
+            is_external_call,
+        } = tx_parties(&transaction.transaction.transaction);
         let (delegate_signer_id, delegate_receiver_id) = delegate_accounts
             .map_or((None, None), |(signer_id, receiver_id)| {
                 (Some(signer_id), Some(receiver_id))
@@ -613,9 +667,9 @@ impl TransactionsData {
             is_completed,
             shard_id: transaction.shard_id,
             receiver_id: receiver_id.clone(),
-            signer_public_key: transaction.transaction.transaction.public_key.to_string(),
+            signer_public_key,
             priority_fee: 0,
-            nonce: transaction.transaction.transaction.nonce,
+            nonce,
             is_relayed: delegate_signer_id.is_some(),
             real_signer_id: delegate_signer_id
                 .as_ref()
@@ -638,6 +692,14 @@ impl TransactionsData {
         accounts.row(&signer_id).set_signer().set_any_signer();
         accounts.row(&tx_row.real_receiver_id).set_real_receiver();
         accounts.row(&tx_row.real_signer_id).set_real_signer();
+
+        if is_external_call {
+            // The call's own run is in the transaction's outcome, not in a receipt.
+            let outcome = &transaction.transaction.execution_outcome.outcome;
+            add_accounts_from_logs(&mut accounts, &outcome.logs);
+            tx_row.gas_burnt += outcome.gas_burnt.as_gas();
+            tx_row.tokens_burnt += outcome.tokens_burnt.as_yoctonear();
+        }
 
         for receipt in &transaction.transaction.receipts {
             add_accounts_from_receipt(&mut accounts, &receipt.receipt);
@@ -970,6 +1032,97 @@ mod tests {
     fn too_short_to_verify_falls_back_to_max() {
         assert_eq!(last_contiguous_block(&[], 42), 42);
         assert_eq!(last_contiguous_block(&chain(&[(42, Some(41))]), 42), 42);
+    }
+
+    const PUBLIC_KEY: &str = "ed25519:DiTM8PeHJiYpYz9Je5Gc43zWD1swkCo2noo6Z42kZzpz";
+    const SIGNATURE: &str = "ed25519:5wWK6BkJE2JSWv3SxkJdp3mkKCx9pfvjugNHxTgjJpnXoX2qyyhkpFgx7e6URQiB2Wt3zGXjqLfQnDriMDaT3tL";
+
+    fn signed_transaction(actions: Value) -> Value {
+        serde_json::json!({
+            "actions": actions,
+            "hash": "6PsQQ3YHEAGGrh3hXqyn3f7WSaodoVK3Kd44BrKRjQcs",
+            "nonce": 221808160000613u64,
+            "priority_fee": 0,
+            "public_key": PUBLIC_KEY,
+            "receiver_id": "ddegener.near",
+            "signature": SIGNATURE,
+            "signer_id": "meteor-relayer.near",
+        })
+    }
+
+    fn parties(transaction: Value) -> TxParties {
+        tx_parties(&serde_json::from_value::<TransactionEnvelopeView>(transaction).unwrap())
+    }
+
+    /// A transaction as nodes before 2.15 write it, with no `kind`, is a signed transaction.
+    #[test]
+    fn parties_of_a_signed_transaction() {
+        let transaction = signed_transaction(serde_json::json!([{"Transfer": {"deposit": "1"}}]));
+        assert_eq!(
+            parties(transaction),
+            TxParties {
+                signer_id: "meteor-relayer.near".to_string(),
+                receiver_id: "ddegener.near".to_string(),
+                signer_public_key: PUBLIC_KEY.to_string(),
+                nonce: 221808160000613,
+                delegate: None,
+                is_external_call: false,
+            }
+        );
+    }
+
+    #[test]
+    fn parties_of_a_relayed_transaction() {
+        let mut transaction = signed_transaction(serde_json::json!([{"Delegate": {
+            "delegate_action": {
+                "actions": [{"FunctionCall": {
+                    "args": "eyJ0b2tlbl9kcm9wcyI6W119",
+                    "deposit": "0",
+                    "gas": 300000000000000u64,
+                    "method_name": "harvest",
+                }}],
+                "max_block_height": 453881342,
+                "nonce": 222698445000093u64,
+                "public_key": "ed25519:457bmErKqgPU5Z8PaQbCvZR35T7dod3bAq48jnsiqYqG",
+                "receiver_id": "aa-harvest-moon.near",
+                "sender_id": "ddegener.near",
+            },
+            "signature": "ed25519:5ZVTm1JWW6BZALzZGd63j6VsYarv2YMBRgMLEvLuzSTWTzSnKU9Da5SsKZ6GFSEeDjPBNATpzAoTLbMSttg6CUVz",
+        }}]));
+        transaction["kind"] = "signed".into();
+        let parties = parties(transaction);
+        assert_eq!(parties.signer_id, "meteor-relayer.near");
+        assert_eq!(
+            parties.delegate,
+            Some((
+                "ddegener.near".to_string(),
+                "aa-harvest-moon.near".to_string()
+            ))
+        );
+        assert!(!parties.is_external_call);
+    }
+
+    /// An external call has no signer, key or nonce: its contract stands in for both sides.
+    #[test]
+    fn parties_of_an_external_call() {
+        let transaction = serde_json::json!({
+            "kind": "external_call",
+            "contract_id": "wallet.near",
+            "payload": "AQID",
+            "transaction_id": "EbcENRz7RXeUHNx4yYqHSyWvbDqLuVZtwwZwjGMvq1a4",
+            "state_init": null,
+        });
+        assert_eq!(
+            parties(transaction),
+            TxParties {
+                signer_id: "wallet.near".to_string(),
+                receiver_id: "wallet.near".to_string(),
+                signer_public_key: String::new(),
+                nonce: 0,
+                delegate: None,
+                is_external_call: true,
+            }
+        );
     }
 }
 

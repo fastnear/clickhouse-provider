@@ -5,7 +5,8 @@ use fastnear_primitives::near_primitives::hash::CryptoHash;
 
 use crate::types::{ActionRow, BlockInfo, EventRow, ImprovedReceiptView, PendingTransaction};
 use fastnear_primitives::near_primitives::views::{
-    AccessKeyPermissionView, ActionView, ExecutionOutcomeView, ExecutionStatusView, ReceiptEnumView,
+    AccessKeyPermissionView, ActionView, EccTransactionView, ExecutionOutcomeView,
+    ExecutionStatusView, ReceiptEnumView,
 };
 use serde::Deserialize;
 
@@ -163,6 +164,131 @@ pub fn parse_event(event: &str) -> Option<Event> {
     Some(event)
 }
 
+fn is_success(execution_status: &ExecutionStatusView) -> bool {
+    match execution_status {
+        ExecutionStatusView::Unknown | ExecutionStatusView::Failure(_) => false,
+        ExecutionStatusView::SuccessValue(_) | ExecutionStatusView::SuccessReceiptId(_) => true,
+    }
+}
+
+/// What the event rows of one execution share: a receipt's run, or an external call's own run.
+struct EventContext<'a> {
+    /// The receipt id, or the transaction id of an external call.
+    receipt_id: &'a str,
+    /// The receipt's index in the block, or the transaction's index for an external call.
+    receipt_index: u32,
+    block_info: &'a BlockInfo,
+    transaction_hash: &'a str,
+    signer_id: &'a str,
+    predecessor_id: &'a str,
+    receiver_id: &'a str,
+    is_success: bool,
+    num_actions: u16,
+}
+
+fn push_event_rows(
+    event_rows: &mut Vec<EventRow>,
+    logs: &[String],
+    context: &EventContext,
+    block_data_index: &mut u32,
+) {
+    let num_logs = logs.len() as u16;
+    for (log_index, log) in logs.iter().enumerate() {
+        let log_index = u16::try_from(log_index).expect("Log index overflow");
+        let event = if log.starts_with(EVENT_LOG_PREFIX) {
+            parse_event(&log.as_str()[EVENT_LOG_PREFIX.len()..])
+        } else {
+            None
+        }
+        .unwrap_or_default();
+        // Data rows
+
+        let num_data = event.data.len() as u16;
+        for (data_index, data) in event.data.into_iter().enumerate() {
+            let current_block_data_index = *block_data_index;
+            *block_data_index += 1;
+            event_rows.push(EventRow {
+                receipt_id: context.receipt_id.to_string(),
+                block_height: context.block_info.block_height,
+                block_timestamp: context.block_info.block_timestamp,
+                receipt_index: context.receipt_index,
+                log_index,
+                data_index: u16::try_from(data_index).expect("Data index overflow"),
+                block_data_index: current_block_data_index,
+                transaction_hash: context.transaction_hash.to_string(),
+                signer_id: context.signer_id.to_string(),
+                predecessor_id: context.predecessor_id.to_string(),
+                receiver_id: context.receiver_id.to_string(),
+                is_success: context.is_success,
+                num_actions: context.num_actions,
+                num_logs,
+                num_data,
+
+                version: event.version.clone(),
+                standard: event.standard.clone(),
+                event: event.event.clone(),
+
+                data_account_id: data
+                    .account_id
+                    .as_ref()
+                    .map(|account_id| account_id.to_string()),
+                data_receiver_id: data
+                    .receiver_id
+                    .as_ref()
+                    .map(|receiver_id| receiver_id.to_string()),
+                data_owner_id: data.owner_id.as_ref().map(|owner_id| owner_id.to_string()),
+                data_old_owner_id: data
+                    .old_owner_id
+                    .as_ref()
+                    .map(|old_owner_id| old_owner_id.to_string()),
+                data_new_owner_id: data
+                    .new_owner_id
+                    .as_ref()
+                    .map(|new_owner_id| new_owner_id.to_string()),
+                data_liquidation_account_id: data
+                    .liquidation_account_id
+                    .as_ref()
+                    .map(|liquidation_account_id| liquidation_account_id.to_string()),
+                data_token_id: data.parsed_token_id,
+                data_amount: data.parsed_amount,
+            });
+        }
+    }
+}
+
+/// The event rows of an external call's own run. It runs its contract in the transaction's
+/// outcome, so its logs are there and not on any receipt: the rows take the transaction id as
+/// their `receipt_id` and the transaction's index as their `receipt_index`. The contract stands
+/// in for the signer and the predecessor, as it does on the receipts the call sends.
+pub fn extract_external_call_events(
+    call: &EccTransactionView,
+    tx_index: u32,
+    outcome: &ExecutionOutcomeView,
+    block_info: &BlockInfo,
+    block_data_index: &mut u32,
+) -> Vec<EventRow> {
+    let mut event_rows = vec![];
+    let transaction_id = call.transaction_id.to_string();
+    let contract_id = call.contract_id.as_str();
+    push_event_rows(
+        &mut event_rows,
+        &outcome.logs,
+        &EventContext {
+            receipt_id: &transaction_id,
+            receipt_index: tx_index,
+            block_info,
+            transaction_hash: &transaction_id,
+            signer_id: contract_id,
+            predecessor_id: contract_id,
+            receiver_id: contract_id,
+            is_success: is_success(&outcome.status),
+            num_actions: 0,
+        },
+        block_data_index,
+    );
+    event_rows
+}
+
 pub fn extract_rows(
     receipt: &ImprovedReceiptView,
     receipt_index: u32,
@@ -202,10 +328,7 @@ pub fn extract_rows(
         logs,
         ..
     } = outcome;
-    let is_success = match &execution_status {
-        ExecutionStatusView::Unknown | ExecutionStatusView::Failure(_) => false,
-        ExecutionStatusView::SuccessValue(_) | ExecutionStatusView::SuccessReceiptId(_) => true,
-    };
+    let is_success = is_success(execution_status);
     let return_value_int = extract_return_value_int(&execution_status);
     let status_success_value = match &execution_status {
         ExecutionStatusView::SuccessValue(value) => {
@@ -227,70 +350,26 @@ pub fn extract_rows(
             gas_price,
             is_promise_yield: _is_promise_yield,
             refund_to,
+            authorization_context: _,
+            creation_protocol_version: _,
         } => {
             let num_actions = actions.len() as u16;
-            let num_logs = logs.len() as u16;
-            for (log_index, log) in logs.into_iter().enumerate() {
-                let log_index = u16::try_from(log_index).expect("Log index overflow");
-                let event = if log.starts_with(EVENT_LOG_PREFIX) {
-                    parse_event(&log.as_str()[EVENT_LOG_PREFIX.len()..])
-                } else {
-                    None
-                }
-                .unwrap_or_default();
-                // Data rows
-
-                let num_data = event.data.len() as u16;
-                for (data_index, data) in event.data.into_iter().enumerate() {
-                    let current_block_data_index = *block_data_index;
-                    *block_data_index += 1;
-                    event_rows.push(EventRow {
-                        receipt_id: receipt_id.clone(),
-                        block_height: *block_height,
-                        block_timestamp: *block_timestamp,
-                        receipt_index,
-                        log_index,
-                        data_index: u16::try_from(data_index).expect("Data index overflow"),
-                        block_data_index: current_block_data_index,
-                        transaction_hash: tx_hash.to_string(),
-                        signer_id: signer_id.to_string(),
-                        predecessor_id: predecessor_id.clone(),
-                        receiver_id: receiver_id.clone(),
-                        is_success,
-                        num_actions,
-                        num_logs,
-                        num_data,
-
-                        version: event.version.clone(),
-                        standard: event.standard.clone(),
-                        event: event.event.clone(),
-
-                        data_account_id: data
-                            .account_id
-                            .as_ref()
-                            .map(|account_id| account_id.to_string()),
-                        data_receiver_id: data
-                            .receiver_id
-                            .as_ref()
-                            .map(|receiver_id| receiver_id.to_string()),
-                        data_owner_id: data.owner_id.as_ref().map(|owner_id| owner_id.to_string()),
-                        data_old_owner_id: data
-                            .old_owner_id
-                            .as_ref()
-                            .map(|old_owner_id| old_owner_id.to_string()),
-                        data_new_owner_id: data
-                            .new_owner_id
-                            .as_ref()
-                            .map(|new_owner_id| new_owner_id.to_string()),
-                        data_liquidation_account_id: data
-                            .liquidation_account_id
-                            .as_ref()
-                            .map(|liquidation_account_id| liquidation_account_id.to_string()),
-                        data_token_id: data.parsed_token_id,
-                        data_amount: data.parsed_amount,
-                    });
-                }
-            }
+            push_event_rows(
+                &mut event_rows,
+                logs,
+                &EventContext {
+                    receipt_id: &receipt_id,
+                    receipt_index,
+                    block_info,
+                    transaction_hash: &tx_hash.to_string(),
+                    signer_id: signer_id.as_str(),
+                    predecessor_id: &predecessor_id,
+                    receiver_id: &receiver_id,
+                    is_success,
+                    num_actions,
+                },
+                block_data_index,
+            );
 
             for (action_index, action) in actions.into_iter().enumerate() {
                 let action_index = u16::try_from(action_index).expect("Action index overflow");
@@ -498,4 +577,91 @@ fn action_type(action: &ActionView) -> String {
         ActionView::UniversalStateInit { .. } => "UniversalStateInit",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TRANSACTION_ID: &str = "EbcENRz7RXeUHNx4yYqHSyWvbDqLuVZtwwZwjGMvq1a4";
+
+    fn external_call_events(status: serde_json::Value) -> (Vec<EventRow>, u32) {
+        let call: EccTransactionView = serde_json::from_value(json!({
+            "contract_id": "wallet.near",
+            "payload": "AQID",
+            "transaction_id": TRANSACTION_ID,
+            "state_init": null,
+        }))
+        .unwrap();
+        let transfers = json!({
+            "standard": "nep141",
+            "version": "1.0.0",
+            "event": "ft_transfer",
+            "data": [
+                {"old_owner_id": "alice.near", "new_owner_id": "bob.near", "amount": "5"},
+                {"old_owner_id": "alice.near", "new_owner_id": "carol.near", "amount": "7"},
+            ],
+        });
+        let outcome: ExecutionOutcomeView = serde_json::from_value(json!({
+            "executor_id": "wallet.near",
+            "gas_burnt": 2428000000000u64,
+            "logs": ["a plain log", format!("{EVENT_LOG_PREFIX}{transfers}")],
+            "metadata": {"gas_profile": null, "version": 1},
+            "receipt_ids": [],
+            "status": status,
+            "tokens_burnt": "242800000000000000000",
+        }))
+        .unwrap();
+        let block_info = BlockInfo {
+            block_height: 100,
+            block_hash: CryptoHash::default(),
+            block_timestamp: 1_000,
+        };
+        let mut block_data_index = 40;
+        let rows =
+            extract_external_call_events(&call, 3, &outcome, &block_info, &mut block_data_index);
+        (rows, block_data_index)
+    }
+
+    /// The events an external call logs in its own run are keyed by its transaction id, and the
+    /// contract stands in for the signer and the predecessor.
+    #[test]
+    fn external_call_events_take_the_transaction_id() {
+        let (rows, block_data_index) = external_call_events(json!({"SuccessValue": ""}));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(block_data_index, 42);
+        for (data_index, row) in rows.iter().enumerate() {
+            assert_eq!(row.receipt_id, TRANSACTION_ID);
+            assert_eq!(row.transaction_hash, TRANSACTION_ID);
+            assert_eq!(row.block_height, 100);
+            assert_eq!(row.block_timestamp, 1_000);
+            assert_eq!(row.receipt_index, 3);
+            assert_eq!(row.log_index, 1);
+            assert_eq!(row.data_index, data_index as u16);
+            assert_eq!(row.block_data_index, 40 + data_index as u32);
+            assert_eq!(row.signer_id, "wallet.near");
+            assert_eq!(row.predecessor_id, "wallet.near");
+            assert_eq!(row.receiver_id, "wallet.near");
+            assert!(row.is_success);
+            assert_eq!(row.num_actions, 0);
+            assert_eq!(row.num_logs, 2);
+            assert_eq!(row.num_data, 2);
+            assert_eq!(row.event.as_deref(), Some("ft_transfer"));
+            assert_eq!(row.data_old_owner_id.as_deref(), Some("alice.near"));
+        }
+        assert_eq!(rows[0].data_new_owner_id.as_deref(), Some("bob.near"));
+        assert_eq!(rows[1].data_amount, Some(7));
+    }
+
+    /// A refused call keeps the logs of its run, and its event rows are not successful.
+    #[test]
+    fn events_of_a_refused_external_call_are_not_successful() {
+        let refused = json!({"Failure": {"InvalidTxError": {
+            "ContractNotFound": {"contract_id": "wallet.near"},
+        }}});
+        let (rows, _) = external_call_events(refused);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.is_success));
+    }
 }
