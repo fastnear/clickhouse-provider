@@ -220,10 +220,18 @@ pub struct TransactionsData {
     pub prev_commit_done: Option<oneshot::Receiver<()>>,
     pub commit_seq: u64,
     pub db: Arc<ClickDB>,
+    /// Where each commit reports the last block it made durable, for `/indexer-health`.
+    /// `None` when the endpoint is not served (backfill runs).
+    pub health: Option<Arc<health::StreamHealth>>,
 }
 
 impl TransactionsData {
-    pub fn new(chain_id: ChainId, is_backfill: bool, db: Arc<ClickDB>) -> Self {
+    pub fn new(
+        chain_id: ChainId,
+        is_backfill: bool,
+        db: Arc<ClickDB>,
+        health: Option<Arc<health::StreamHealth>>,
+    ) -> Self {
         if env::var("COMMIT_EVERY_BLOCK").is_ok() {
             tracing::log::warn!(
                 target: CLICKHOUSE_TARGET,
@@ -251,6 +259,7 @@ impl TransactionsData {
             prev_commit_done: None,
             commit_seq: 0,
             db,
+            health,
         }
     }
 
@@ -799,6 +808,7 @@ impl TransactionsData {
         self.commit_seq += 1;
 
         let db = self.db.clone();
+        let health = self.health.clone();
         let handle = tokio::spawn(async move {
             let start = std::time::Instant::now();
             let _permit = permit;
@@ -867,6 +877,11 @@ impl TransactionsData {
                 })?;
             }
             insert_rows_with_retry(&db, &blocks, "blocks").await?;
+            // Health follows what is durable, not what was received. The `blocks` inserts are
+            // serialised by the chain above, so this only ever moves forward.
+            if let (Some(health), Some(block)) = (&health, blocks.last()) {
+                health.record(block.block_timestamp, block.block_height);
+            }
             let _ = done_tx.send(());
 
             let duration = start.elapsed().as_millis();

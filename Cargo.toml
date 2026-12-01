@@ -31,4 +31,9 @@ reqwest = { version = "0.12.2", features = ["json"] }
 
 zstd = "0.13.3"
 
+# Only for the `/indexer-health` endpoint. `actix-rt` keeps its default features on purpose:
+# older actix-server releases use its `net` and `signal` modules without enabling them, and stop
+# compiling against actix-rt >= 2.16 - a pairing an existing Cargo.lock can steer the resolver into.
+actix-web = { version = "4", default-features = false }
+actix-rt = "2"
 
